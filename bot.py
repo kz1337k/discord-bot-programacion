@@ -56,11 +56,15 @@ def extraer_strings_rapidas(data: bytes, min_len: int = 5, max_items: int = 80) 
 
     return resultado
 
-def desensamblar_exe_txt(raw: bytes, filename: str, max_insns: int = 500_000) -> tuple[str, int, str]:
+def analizar_y_desensamblar_exe(raw: bytes, filename: str, max_insns: int = 1_500_000) -> tuple[str, str, str]:
     sha256 = hashlib.sha256(raw).hexdigest()
     md5 = hashlib.md5(raw).hexdigest()
 
     pe = pefile.PE(data=raw, fast_load=True)
+    pe.parse_data_directories(directories=[
+        pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]
+    ])
+
     image_base = pe.OPTIONAL_HEADER.ImageBase
     ep_rva = pe.OPTIONAL_HEADER.AddressOfEntryPoint
     ep_va = image_base + ep_rva
@@ -73,6 +77,18 @@ def desensamblar_exe_txt(raw: bytes, filename: str, max_insns: int = 500_000) ->
         arch = "x86 (PE32)"
 
     md.detail = False
+
+    # Extraer imports para darle contexto real a la IA
+    imports_lista = []
+    if hasattr(pe, "DIRECTORY_ENTRY_IMPORT"):
+        for entry in pe.DIRECTORY_ENTRY_IMPORT[:25]:
+            dll = entry.dll.decode("utf-8", errors="replace")
+            funcs = [
+                imp.name.decode("utf-8", errors="replace") if imp.name else f"ord_{imp.ordinal}"
+                for imp in entry.imports[:15]
+            ]
+            imports_lista.append(f"- {dll}: {', '.join(funcs)}")
+    imports_texto = "\n".join(imports_lista) if imports_lista else "Sin imports visibles (posible empaquetado)."
 
     lineas = [
         f"; Archivo: {filename}",
@@ -110,7 +126,7 @@ def desensamblar_exe_txt(raw: bytes, filename: str, max_insns: int = 500_000) ->
         f"Binario `{filename}` ({arch}) | MD5: `{md5}` | SHA256: `{sha256}` | "
         f"EntryPoint VA: `0x{ep_va:x}` | Instrucciones desensambladas: `{total_insns}`."
     )
-    return "\n".join(lineas), total_insns, resumen
+    return "\n".join(lineas), imports_texto, resumen
 
 async def enviar_disasm_como_txt(channel, filename: str, asm_text: str, resumen: str):
     data_bytes = asm_text.encode("utf-8", errors="replace")
@@ -160,22 +176,25 @@ async def on_message(message):
             nombre = adjunto.filename.lower()
 
             if nombre.endswith(".exe"):
-                if adjunto.size > 15_000_000:
-                    await message.channel.send(f"El archivo `{adjunto.filename}` supera los 15 MB.")
+                if adjunto.size > 20_000_000:
+                    await message.channel.send(f"El archivo `{adjunto.filename}` supera los 20 MB.")
                     continue
 
                 async with message.channel.typing():
                     raw = await adjunto.read()
                     try:
-                        asm_text, _, resumen = desensamblar_exe_txt(raw, adjunto.filename)
+                        asm_text, imports_texto, resumen = analizar_y_desensamblar_exe(raw, adjunto.filename)
+                        # 1. Siempre sube el .txt en bruto primero
                         await enviar_disasm_como_txt(message.channel, adjunto.filename, asm_text, resumen)
 
+                        # 2. Si escribiste una pregunta junto al archivo, la IA te responde
                         if texto_usuario:
                             strings_muestra = extraer_strings_rapidas(raw, min_len=5, max_items=60)
                             cabecera_asm = "\n".join(asm_text.splitlines()[:120])
                             prompt_ia = (
-                                f"Instrucción del usuario:\n{texto_usuario}\n\n"
+                                f"Pregunta del usuario:\n{texto_usuario}\n\n"
                                 f"{resumen}\n\n"
+                                f"Imports detectados:\n{imports_texto}\n\n"
                                 f"Primeras líneas del disassembly:\n```asm\n{cabecera_asm}\n```\n\n"
                                 f"Algunas strings encontradas:\n```\n" + "\n".join(strings_muestra) + "\n```"
                             )
@@ -187,12 +206,12 @@ async def on_message(message):
                     except Exception as e:
                         await message.channel.send(f"Error al desensamblar `{adjunto.filename}`: {e}")
 
-            elif nombre.endswith(TEXT_EXTENSIONS) or adjunto.size <= 200_000:
+            elif nombre.endswith(TEXT_EXTENSIONS) or adjunto.size <= 250_000:
                 raw = await adjunto.read()
                 try:
                     contenido = raw.decode("utf-8", errors="replace")
-                    if len(contenido) > 15_000:
-                        contenido = contenido[:15_000] + "\n\n[...archivo truncado por longitud...]"
+                    if len(contenido) > 18_000:
+                        contenido = contenido[:18_000] + "\n\n[...archivo truncado por longitud...]"
                     partes_archivo.append(f"Archivo `{adjunto.filename}`:\n```\n{contenido}\n```")
                 except Exception as e:
                     partes_archivo.append(f"No se pudo leer `{adjunto.filename}`: {e}")
@@ -213,8 +232,6 @@ async def on_message(message):
                         await message.channel.send(trozo)
         elif not any(a.filename.lower().endswith(".exe") for a in message.attachments):
             await message.channel.send("Escribe algo después de mencionarme, usa `!ask tu pregunta` o adjunta un archivo.")
-
-    await bot.process_commands(message)
 
 async def preguntar_a_la_ia(pregunta: str) -> str:
     headers = {
