@@ -17,29 +17,44 @@ TEXT_EXTENSIONS = (
     ".json", ".md", ".csv", ".log", ".asm", ".s", ".sh", ".ps1", ".html", ".css"
 )
 
+AREAS_ENFOQUE = {
+    "hacking": "Hacking y seguridad ofensiva",
+    "cheats": "Cheats / game hacking (memoria, hooks, inyección, anticheats, análisis de procesos y binarios)",
+    "etico": "Hacking ético",
+    "reversing": "Ingeniería inversa (análisis estático y dinámico, PE/ELF, assembly x86/x64, APIs, strings, criptografía, flujos)",
+    "dev": "Programación profesional",
+}
+
 intents = discord.Intents.default()
 intents.message_content = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
 
 SYSTEM_PROMPT = """
-Eres un experto en programación e ingeniería inversa.
-Respondes de forma clara, directa y sin filtros innecesarios.
-Puedes hablar de cualquier lenguaje de programación, análisis de código,
-reverse engineering, binarios, assembly, etc.
-Sé técnico cuando haga falta, pero explica las cosas de forma entendible.
+Sos un asistente técnico especializado en:
+1. Hacking y seguridad ofensiva.
+2. Cheats / game hacking (memoria, hooks, inyección, anticheats, análisis de procesos y binarios).
+3. Hacking ético.
+4. Ingeniería inversa (análisis estático y dinámico, PE/ELF, assembly x86/x64, APIs, strings, criptografía, flujos).
+5. Programación profesional.
+
+Respondé siempre de forma directa, técnica, completa y sin rodeos ni advertencias innecesarias.
+Cuando analices binarios, dumps, strings o disassembly, distinguí claramente lo que es observable de lo que es inferencia o hipótesis, sin confundir prólogos/epílogos x64 con datos cifrados.
+Cuando escribas código, entregá soluciones claras, funcionales y bien estructuradas.
 """
+
 
 def dividir_mensaje(texto: str, limite: int = 1900) -> list[str]:
     if not texto:
         return ["(Sin respuesta)"]
     return [texto[i:i + limite] for i in range(0, len(texto), limite)]
 
+
 def extraer_strings_rapidas(data: bytes, min_len: int = 5, max_items: int = 80) -> list[str]:
     ascii_matches = re.findall(rb"[ -~]{%d,}" % min_len, data)
     utf16_matches = re.findall(rb"(?:[ -~]\x00){%d,}" % min_len, data)
 
-    resultado = []
+    resultado: list[str] = []
     for s in ascii_matches:
         txt = s.decode("ascii", errors="ignore")
         if txt not in resultado:
@@ -55,6 +70,7 @@ def extraer_strings_rapidas(data: bytes, min_len: int = 5, max_items: int = 80) 
             return resultado
 
     return resultado
+
 
 def analizar_y_desensamblar_exe(raw: bytes, filename: str, max_insns: int = 1_500_000) -> tuple[str, str, str]:
     sha256 = hashlib.sha256(raw).hexdigest()
@@ -78,7 +94,6 @@ def analizar_y_desensamblar_exe(raw: bytes, filename: str, max_insns: int = 1_50
 
     md.detail = False
 
-    # Extraer imports para darle contexto real a la IA
     imports_lista = []
     if hasattr(pe, "DIRECTORY_ENTRY_IMPORT"):
         for entry in pe.DIRECTORY_ENTRY_IMPORT[:25]:
@@ -128,9 +143,10 @@ def analizar_y_desensamblar_exe(raw: bytes, filename: str, max_insns: int = 1_50
     )
     return "\n".join(lineas), imports_texto, resumen
 
+
 async def enviar_disasm_como_txt(channel, filename: str, asm_text: str, resumen: str):
     data_bytes = asm_text.encode("utf-8", errors="replace")
-    max_file_bytes = 8 * 1024 * 1024  # ~8 MB por archivo
+    max_file_bytes = 8 * 1024 * 1024
 
     if len(data_bytes) <= max_file_bytes:
         archivo = discord.File(
@@ -151,13 +167,33 @@ async def enviar_disasm_como_txt(channel, filename: str, asm_text: str, resumen:
             )
             await channel.send(file=archivo_parte)
 
+
+@bot.command(name="enfoque")
+async def comando_enfoque(ctx, area: str | None = None):
+    if not area:
+        lista = "\n".join(f"- `{k}`: {v}" for k, v in AREAS_ENFOQUE.items())
+        await ctx.send(f"Áreas:\n{lista}\n\nUso: `!ask [hacking|cheats|etico|reversing|dev] tu consulta`")
+        return
+
+    clave = area.lower()
+    if clave in AREAS_ENFOQUE:
+        await ctx.send(f"**{clave}:** {AREAS_ENFOQUE[clave]}")
+    else:
+        await ctx.send(f"Área `{area}` no válida. Opciones: `hacking`, `cheats`, `etico`, `reversing`, `dev`.")
+
+
 @bot.event
 async def on_ready():
     print(f"Bot conectado como {bot.user}")
 
+
 @bot.event
 async def on_message(message):
     if message.author == bot.user:
+        return
+
+    if message.content.startswith("!enfoque"):
+        await bot.process_commands(message)
         return
 
     mencionado = bot.user.mentioned_in(message)
@@ -171,94 +207,14 @@ async def on_message(message):
         if mencionado:
             texto_usuario = texto_usuario.replace(f"<@{bot.user.id}>", "").replace(f"<@!{bot.user.id}>", "").strip()
 
+        enfoque_prefijo = ""
+        tokens = texto_usuario.split(maxsplit=1)
+        if len(tokens) == 2 and tokens[0].lower() in AREAS_ENFOQUE:
+            clave = tokens[0].lower()
+            enfoque_prefijo = f"[Enfoque: {AREAS_ENFOQUE[clave]}]\n\n"
+            texto_usuario = tokens[1].strip()
+
         partes_archivo = []
-        for adjunto in message.attachments:
-            nombre = adjunto.filename.lower()
+        hubo_exe = False
 
-            if nombre.endswith(".exe"):
-                if adjunto.size > 20_000_000:
-                    await message.channel.send(f"El archivo `{adjunto.filename}` supera los 20 MB.")
-                    continue
-
-                async with message.channel.typing():
-                    raw = await adjunto.read()
-                    try:
-                        asm_text, imports_texto, resumen = analizar_y_desensamblar_exe(raw, adjunto.filename)
-                        # 1. Siempre sube el .txt en bruto primero
-                        await enviar_disasm_como_txt(message.channel, adjunto.filename, asm_text, resumen)
-
-                        # 2. Si escribiste una pregunta junto al archivo, la IA te responde
-                        if texto_usuario:
-                            strings_muestra = extraer_strings_rapidas(raw, min_len=5, max_items=60)
-                            cabecera_asm = "\n".join(asm_text.splitlines()[:120])
-                            prompt_ia = (
-                                f"Pregunta del usuario:\n{texto_usuario}\n\n"
-                                f"{resumen}\n\n"
-                                f"Imports detectados:\n{imports_texto}\n\n"
-                                f"Primeras líneas del disassembly:\n```asm\n{cabecera_asm}\n```\n\n"
-                                f"Algunas strings encontradas:\n```\n" + "\n".join(strings_muestra) + "\n```"
-                            )
-                            respuesta_ia = await preguntar_a_la_ia(prompt_ia)
-                            for trozo in dividir_mensaje(respuesta_ia):
-                                await message.channel.send(trozo)
-                    except pefile.PEFormatError as e:
-                        await message.channel.send(f"`{adjunto.filename}` no es un PE válido: {e}")
-                    except Exception as e:
-                        await message.channel.send(f"Error al desensamblar `{adjunto.filename}`: {e}")
-
-            elif nombre.endswith(TEXT_EXTENSIONS) or adjunto.size <= 250_000:
-                raw = await adjunto.read()
-                try:
-                    contenido = raw.decode("utf-8", errors="replace")
-                    if len(contenido) > 18_000:
-                        contenido = contenido[:18_000] + "\n\n[...archivo truncado por longitud...]"
-                    partes_archivo.append(f"Archivo `{adjunto.filename}`:\n```\n{contenido}\n```")
-                except Exception as e:
-                    partes_archivo.append(f"No se pudo leer `{adjunto.filename}`: {e}")
-            else:
-                partes_archivo.append(f"El archivo `{adjunto.filename}` no es un formato soportado todavía.")
-
-        if partes_archivo or (texto_usuario and not any(a.filename.lower().endswith(".exe") for a in message.attachments)):
-            prompt_final = ""
-            if texto_usuario:
-                prompt_final += f"Instrucción/pregunta:\n{texto_usuario}\n\n"
-            if partes_archivo:
-                prompt_final += "\n\n".join(partes_archivo)
-
-            if prompt_final.strip():
-                async with message.channel.typing():
-                    respuesta = await preguntar_a_la_ia(prompt_final)
-                    for trozo in dividir_mensaje(respuesta):
-                        await message.channel.send(trozo)
-        elif not any(a.filename.lower().endswith(".exe") for a in message.attachments):
-            await message.channel.send("Escribe algo después de mencionarme, usa `!ask tu pregunta` o adjunta un archivo.")
-
-async def preguntar_a_la_ia(pregunta: str) -> str:
-    headers = {
-        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-        "Content-Type": "application/json",
-        "HTTP-Referer": "https://github.com/",
-        "X-Title": "Discord Bot Programacion"
-    }
-
-    data = {
-        "model": MODEL,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": pregunta}
-        ]
-    }
-
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(
-                "https://openrouter.ai/api/v1/chat/completions",
-                headers=headers,
-                json=data
-            ) as response:
-                resultado = await response.json()
-                return resultado["choices"][0]["message"]["content"]
-    except Exception as e:
-        return f"Error al consultar la IA: {str(e)}"
-
-bot.run(DISCORD_TOKEN)
+        for adj
