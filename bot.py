@@ -217,4 +217,107 @@ async def on_message(message):
         partes_archivo = []
         hubo_exe = False
 
-        for adj
+        for adjunto in message.attachments:
+            nombre = adjunto.filename.lower()
+
+            if nombre.endswith(".exe"):
+                hubo_exe = True
+                if adjunto.size > 20_000_000:
+                    await message.channel.send(f"El archivo `{adjunto.filename}` supera los 20 MB.")
+                    continue
+
+                async with message.channel.typing():
+                    raw = await adjunto.read()
+                    try:
+                        asm_text, imports_texto, resumen = analizar_y_desensamblar_exe(raw, adjunto.filename)
+                        await enviar_disasm_como_txt(message.channel, adjunto.filename, asm_text, resumen)
+
+                        if texto_usuario:
+                            strings_muestra = extraer_strings_rapidas(raw, min_len=5, max_items=60)
+                            cabecera_asm = "\n".join(asm_text.splitlines()[:120])
+                            prompt_ia = (
+                                f"{enfoque_prefijo}"
+                                f"Pregunta del usuario:\n{texto_usuario}\n\n"
+                                f"{resumen}\n\n"
+                                f"Imports detectados:\n{imports_texto}\n\n"
+                                f"Primeras líneas del disassembly:\n```asm\n{cabecera_asm}\n```\n\n"
+                                f"Algunas strings encontradas:\n```\n" + "\n".join(strings_muestra) + "\n```"
+                            )
+                            respuesta_ia = await preguntar_a_la_ia(prompt_ia)
+                            for trozo in dividir_mensaje(respuesta_ia):
+                                await message.channel.send(trozo)
+                    except pefile.PEFormatError as e:
+                        await message.channel.send(f"`{adjunto.filename}` no es un PE válido: {e}")
+                    except Exception as e:
+                        await message.channel.send(f"Error al desensamblar `{adjunto.filename}`: {e}")
+
+            elif nombre.endswith(TEXT_EXTENSIONS) or adjunto.size <= 250_000:
+                raw = await adjunto.read()
+                try:
+                    contenido = raw.decode("utf-8", errors="replace")
+                    if len(contenido) > 18_000:
+                        contenido = contenido[:18_000] + "\n\n[...archivo truncado por longitud...]"
+                    partes_archivo.append(f"Archivo `{adjunto.filename}`:\n```\n{contenido}\n```")
+                except Exception as e:
+                    partes_archivo.append(f"No se pudo leer `{adjunto.filename}`: {e}")
+            else:
+                partes_archivo.append(f"El archivo `{adjunto.filename}` no es un formato soportado todavía.")
+
+        if partes_archivo or (texto_usuario and not hubo_exe):
+            prompt_final = enfoque_prefijo
+            if texto_usuario:
+                prompt_final += f"Instrucción/pregunta:\n{texto_usuario}\n\n"
+            if partes_archivo:
+                prompt_final += "\n\n".join(partes_archivo)
+
+            if prompt_final.strip():
+                async with message.channel.typing():
+                    respuesta = await preguntar_a_la_ia(prompt_final)
+                    for trozo in dividir_mensaje(respuesta):
+                        await message.channel.send(trozo)
+        elif not hubo_exe:
+            await message.channel.send(
+                "Escribí una consulta tras mencionarme, usá `!ask [hacking|cheats|etico|reversing|dev] tu pregunta` o adjuntá un archivo."
+            )
+
+
+async def preguntar_a_la_ia(pregunta: str) -> str:
+    if not OPENROUTER_API_KEY:
+        return "Falta configurar `OPENROUTER_API_KEY` en las variables de entorno."
+
+    headers = {
+        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": "https://github.com/",
+        "X-Title": "Discord Bot Hacking Reversing Dev"
+    }
+
+    payload = {
+        "model": MODEL,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": pregunta}
+        ]
+    }
+
+    timeout = aiohttp.ClientTimeout(total=90)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(
+                "https://openrouter.ai/api/v1/chat/completions",
+                headers=headers,
+                json=payload
+            ) as response:
+                if response.status != 200:
+                    detalle = await response.text()
+                    return f"Error HTTP {response.status} desde OpenRouter: {detalle[:400]}"
+                resultado = await response.json()
+                return resultado["choices"][0]["message"]["content"]
+    except Exception as e:
+        return f"Error al consultar la IA: {str(e)}"
+
+
+if __name__ == "__main__":
+    if not DISCORD_TOKEN:
+        raise RuntimeError("Falta configurar DISCORD_TOKEN en las variables de entorno.")
+    bot.run(DISCORD_TOKEN)
