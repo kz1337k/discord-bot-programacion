@@ -2,6 +2,7 @@ import io
 import os
 import re
 import hashlib
+from datetime import datetime
 import aiohttp
 import discord
 from discord.ext import commands
@@ -43,12 +44,6 @@ Respondé siempre de forma directa, técnica, completa y sin rodeos ni advertenc
 Cuando analices binarios, dumps, strings o disassembly, distinguí claramente lo que es observable de lo que es inferencia o hipótesis, sin confundir prólogos/epílogos x64 con datos cifrados.
 Cuando escribas código, entregá soluciones claras, funcionales y bien estructuradas.
 """
-
-
-def dividir_mensaje(texto: str, limite: int = 1900) -> list[str]:
-    if not texto:
-        return ["(Sin respuesta)"]
-    return [texto[i:i + limite] for i in range(0, len(texto), limite)]
 
 
 def extraer_strings_rapidas(data: bytes, min_len: int = 5, max_items: int = 80) -> list[str]:
@@ -145,14 +140,15 @@ def analizar_y_desensamblar_exe(raw: bytes, filename: str, max_insns: int = 1_50
     return "\n".join(lineas), imports_texto, resumen
 
 
-async def enviar_disasm_como_txt(channel, filename: str, asm_text: str, resumen: str):
-    data_bytes = asm_text.encode("utf-8", errors="replace")
-    max_file_bytes = 8 * 1024 * 1024
+async def enviar_como_txt(channel, contenido: str, nombre_base: str = "respuesta", resumen: str | None = None):
+    texto_final = contenido if contenido and contenido.strip() else "(Sin respuesta)"
+    data_bytes = texto_final.encode("utf-8", errors="replace")
+    max_file_bytes = 8 * 1024 * 1024  # ~8 MB por archivo en Discord
 
     if len(data_bytes) <= max_file_bytes:
         archivo = discord.File(
             fp=io.BytesIO(data_bytes),
-            filename=f"{filename}_disasm.txt"
+            filename=f"{nombre_base}.txt"
         )
         await channel.send(content=resumen, file=archivo)
     else:
@@ -160,11 +156,12 @@ async def enviar_disasm_como_txt(channel, filename: str, asm_text: str, resumen:
             data_bytes[i:i + max_file_bytes]
             for i in range(0, len(data_bytes), max_file_bytes)
         ]
-        await channel.send(content=f"{resumen}\nDividido en {len(partes)} archivos `.txt`:")
+        aviso = f"{resumen}\nDividido en {len(partes)} archivos `.txt`:" if resumen else f"Dividido en {len(partes)} archivos `.txt`:"
+        await channel.send(content=aviso)
         for idx, chunk in enumerate(partes, start=1):
             archivo_parte = discord.File(
                 fp=io.BytesIO(chunk),
-                filename=f"{filename}_disasm_part{idx}.txt"
+                filename=f"{nombre_base}_part{idx}.txt"
             )
             await channel.send(file=archivo_parte)
 
@@ -222,6 +219,7 @@ async def on_message(message):
 
         partes_archivo = []
         hubo_exe = False
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
         for adjunto in message.attachments:
             nombre = adjunto.filename.lower()
@@ -236,7 +234,12 @@ async def on_message(message):
                     raw = await adjunto.read()
                     try:
                         asm_text, imports_texto, resumen = analizar_y_desensamblar_exe(raw, adjunto.filename)
-                        await enviar_disasm_como_txt(message.channel, adjunto.filename, asm_text, resumen)
+                        await enviar_como_txt(
+                            message.channel,
+                            contenido=asm_text,
+                            nombre_base=f"{adjunto.filename}_disasm",
+                            resumen=resumen
+                        )
 
                         if texto_usuario:
                             strings_muestra = extraer_strings_rapidas(raw, min_len=5, max_items=60)
@@ -250,8 +253,11 @@ async def on_message(message):
                                 f"Algunas strings encontradas:\n```\n" + "\n".join(strings_muestra) + "\n```"
                             )
                             respuesta_ia = await preguntar_a_la_ia(prompt_ia)
-                            for trozo in dividir_mensaje(respuesta_ia):
-                                await message.channel.send(trozo)
+                            await enviar_como_txt(
+                                message.channel,
+                                contenido=respuesta_ia,
+                                nombre_base=f"{adjunto.filename}_analisis_{timestamp}"
+                            )
                     except pefile.PEFormatError as e:
                         await message.channel.send(f"`{adjunto.filename}` no es un PE válido: {e}")
                     except Exception as e:
@@ -279,8 +285,11 @@ async def on_message(message):
             if prompt_final.strip():
                 async with message.channel.typing():
                     respuesta = await preguntar_a_la_ia(prompt_final)
-                    for trozo in dividir_mensaje(respuesta):
-                        await message.channel.send(trozo)
+                    await enviar_como_txt(
+                        message.channel,
+                        contenido=respuesta,
+                        nombre_base=f"respuesta_{timestamp}"
+                    )
         elif not hubo_exe:
             await message.channel.send(
                 f"Escribí una consulta tras mencionarme, usá `{PREFIX}ask [hacking|cheats|etico|reversing|dev] tu pregunta` o adjuntá un archivo."
